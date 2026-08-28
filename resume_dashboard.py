@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Resume Dashboard v2 - one-click session resume + play logs."""
+"""Resume Dashboard v3 - one-click session resume + inline log preview."""
 
 from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import re
+import sqlite3
 import subprocess
-import time
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +44,7 @@ def log_play(tool: str, sid: str, status: str, detail: str = ""):
 def _fmt_date(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts).strftime("%d,%b %I:%M %p").lstrip("0").replace(" 0", " ")
 
+
 def scan_agy() -> list[dict[str, Any]]:
     sessions = []
     brain = HOME / ".gemini" / "antigravity-cli" / "brain"
@@ -76,7 +75,7 @@ def scan_claude() -> list[dict[str, Any]]:
                             "title": proj.name,
                             "date": dt.datetime.fromtimestamp(ts).isoformat(),
                             "date_fmt": _fmt_date(ts),
-                            "resume_cmd": f"claude resume {j.stem}",
+                            "resume_cmd": f"claude --resume {j.stem}",
                         })
     sessions.sort(key=lambda x: x["date"], reverse=True)
     return sessions[:2]
@@ -104,7 +103,7 @@ def scan_opencode() -> list[dict[str, Any]]:
     sessions = []
     try:
         res = subprocess.run(
-            f"opencode session list -n 6",
+            "opencode session list -n 6",
             capture_output=True, text=True, shell=True, timeout=10,
         )
         for line in res.stdout.strip().split("\n"):
@@ -152,61 +151,6 @@ def scan_kimi() -> list[dict[str, Any]]:
     return sessions[:2]
 
 
-# ── proxy testers ─────────────────────────────────────────────────
-
-DS_FREE_URL = "http://127.0.0.1:22217"
-DS_FREE_REPO = HOME / "OneDrive" / "Desktop" / "ds-free-api"
-DS_FREE_CONFIG = DS_FREE_REPO / "config.toml"
-KIMI_PROXY_URL = "http://localhost:3000"
-
-
-def _read_dsfree_key() -> str:
-    try:
-        import re
-        text = DS_FREE_CONFIG.read_text(encoding="utf-8")
-        match = re.search(r'(?s)\[\[api_keys\]\].*?key\s*=\s*"([^"]+)"', text)
-        return match.group(1) if match else ""
-    except Exception:
-        return ""
-
-
-def test_deepseek() -> dict[str, Any]:
-    key = _read_dsfree_key()
-    if not key:
-        return {"status": "error", "detail": "ds-free-api config key not found"}
-    try:
-        import httpx
-        r = httpx.get(
-            f"{DS_FREE_URL}/v1/models",
-            headers={"Authorization": f"Bearer {key}"},
-            timeout=5,
-        )
-        if r.status_code == 200:
-            models = r.json().get("data", [])
-            names = [m.get("id", "") for m in models]
-            return {"status": "ok", "detail": f"ds-free-api · {', '.join(names)}"}
-        return {"status": "error", "detail": f"HTTP {r.status_code}: {r.text[:100]}"}
-    except Exception as e:
-        return {"status": "error", "detail": f"{DS_FREE_URL} unreachable: {str(e).split(':')[-1].strip()}"}
-
-
-def test_kimi() -> dict[str, Any]:
-    try:
-        import httpx
-        r = httpx.get(
-            f"{KIMI_PROXY_URL}/models",
-            headers={"Authorization": "Bearer Waguri"},
-            timeout=5,
-        )
-        if r.status_code == 200:
-            models = r.json().get("data", [])
-            names = [m["id"] for m in models]
-            return {"status": "ok", "detail": f"kimi-proxy · {', '.join(names)}"}
-        return {"status": "error", "detail": f"HTTP {r.status_code}"}
-    except Exception as e:
-        return {"status": "error", "detail": f"{KIMI_PROXY_URL} unreachable: {str(e).split(':')[-1].strip()}"}
-
-
 # ── resume executor ───────────────────────────────────────────────
 
 def _open_terminal(cmd: str, cwd: str | None = None):
@@ -225,23 +169,14 @@ def _open_terminal(cmd: str, cwd: str | None = None):
         return False, str(e)
 
 
-RESUME_MAP: dict[str, dict[str, Any]] = {
-    "agy": {"label": "AGY", "cwd": None},
-    "claude": {"label": "CLAUDE", "cwd": None},
-    "codex": {"label": "CODEX", "cwd": str(BASE)},
-    "opencode": {"label": "OPENCODE", "cwd": str(BASE)},
-    "kimi": {"label": "KIMI", "cwd": None},
-}
-
-
 @app.post("/api/resume/{tool}/{session_id}")
 def api_resume(tool: str, session_id: str):
     scanners = {
-        "agy": ("agy", f"agy --conversation {session_id}", None),
-        "claude": ("claude", f"claude resume {session_id}", None),
-        "codex": ("codex", f"codex resume {session_id}", str(BASE)),
-        "opencode": ("opencode", f"opencode -s {session_id}", str(BASE)),
-        "kimi": ("kimi", f"kimi -S {session_id}", None),
+        "agy":       ("agy",       f"agy --conversation {session_id}", None),
+        "claude":    ("claude",    f"claude --resume {session_id}",     None),
+        "codex":     ("codex",     f"codex resume {session_id}",        str(BASE)),
+        "opencode":  ("opencode",  f"opencode -s {session_id}",         str(BASE)),
+        "kimi":      ("kimi",      f"kimi -S {session_id}",             None),
     }
     info = scanners.get(tool)
     if not info:
@@ -257,38 +192,259 @@ def api_resume(tool: str, session_id: str):
     return JSONResponse({"ok": False, "error": err}, status_code=500)
 
 
-KIMI_PROXY_EXE = str(HOME / ".kimi-proxy" / "kimi-proxy.exe")
-DS_FREE_EXE = str(DS_FREE_REPO / "ds-free-api.exe")
+# ── log preview (last page of the session) ────────────────────────
+
+def _read_last_lines(path: Path, n: int = 200) -> list[str]:
+    """Efficient last-N-lines reader for potentially large jsonl files."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            block = 8192
+            data = b""
+            while size > 0 and data.count(b"\n") <= n:
+                seek = max(0, size - block)
+                f.seek(seek)
+                data = f.read(size - seek) + data
+                size = seek
+        return data.decode("utf-8", errors="replace").splitlines()[-n:]
+    except Exception:
+        return []
 
 
-@app.post("/api/proxy/start/{name}")
-def api_start_proxy(name: str):
-    if name == "kimi":
-        if not Path(KIMI_PROXY_EXE).exists():
-            return JSONResponse({"ok": False, "error": "kimi-proxy.exe not found"}, status_code=404)
-        ok, err = _open_terminal(f'"{KIMI_PROXY_EXE}"')
-        if ok:
-            log_play("proxy", "kimi", "launched", KIMI_PROXY_EXE)
-            return {"ok": True, "name": "kimi"}
-        return JSONResponse({"ok": False, "error": err}, status_code=500)
-    if name == "deepseek":
-        if not Path(DS_FREE_EXE).exists():
-            return JSONResponse({"ok": False, "error": "ds-free-api.exe not found"}, status_code=404)
-        cmd = f'$env:DS_DATA_DIR="{DS_FREE_REPO}"; $env:RUST_LOG="info"; "{DS_FREE_EXE}" -c "{DS_FREE_CONFIG}"'
-        ok, err = _open_terminal(cmd, str(DS_FREE_REPO))
-        if ok:
-            log_play("proxy", "deepseek", "launched", DS_FREE_EXE)
-            return {"ok": True, "name": "deepseek", "note": "started local ds-free-api"}
-        return JSONResponse({"ok": False, "error": err}, status_code=500)
-    return JSONResponse({"ok": False, "error": f"Unknown proxy: {name}"}, status_code=400)
+def _text_from_content(content: Any) -> str:
+    """Extract plain text from Claude/Codex/Anthropic-style content field."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out = []
+        for part in content:
+            if isinstance(part, str):
+                out.append(part)
+                continue
+            if not isinstance(part, dict):
+                continue
+            t = part.get("type", "")
+            if t == "text":
+                out.append(part.get("text", ""))
+            elif t == "input_text":
+                out.append(part.get("text", ""))
+            elif t == "output_text":
+                out.append(part.get("text", ""))
+            elif t == "tool_use":
+                out.append(f"[tool_use: {part.get('name', '')}]")
+            elif t == "tool_result":
+                r = part.get("content", "")
+                if isinstance(r, list):
+                    r = " ".join(str(p.get("text", "")) if isinstance(p, dict) else str(p) for p in r)
+                out.append(f"[tool_result] {str(r)[:400]}")
+            elif t == "thinking":
+                out.append(f"[thinking] {str(part.get('thinking', ''))[:400]}")
+            elif t == "reasoning":
+                out.append(f"[reasoning] {str(part.get('summary') or part.get('text') or '')[:400]}")
+            elif t == "image":
+                out.append("[image]")
+        return "\n".join(x for x in out if x)
+    if isinstance(content, dict):
+        # single content object
+        return _text_from_content([content])
+    return str(content)
 
+
+def _entry_from_jsonl(j: dict) -> dict | None:
+    """Try many shapes: Claude Code, Codex, Anthropic API."""
+    if not isinstance(j, dict):
+        return None
+    # codex payload metadata line — skip
+    if "payload" in j and set(j.keys()) <= {"payload", "timestamp"}:
+        return None
+    role = j.get("type") or j.get("role") or ""
+    msg = j.get("message")
+    content = None
+    if isinstance(msg, dict):
+        role = msg.get("role") or role
+        content = msg.get("content")
+    if content is None:
+        content = j.get("content")
+    if content is None and "text" in j:
+        content = j.get("text")
+    text = _text_from_content(content)
+    if not text.strip():
+        return None
+    ts = j.get("timestamp") or j.get("ts") or ""
+    if isinstance(ts, (int, float)) and ts > 1_000_000_000:
+        try:
+            ts = dt.datetime.fromtimestamp(ts if ts < 1e12 else ts / 1000).strftime("%H:%M:%S")
+        except Exception:
+            ts = str(ts)
+    return {"role": str(role) or "log", "text": text[:4000], "ts": str(ts) if ts else ""}
+
+
+def _parse_jsonl(lines: list[str], max_entries: int = 50) -> list[dict]:
+    entries = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            j = json.loads(line)
+        except Exception:
+            continue
+        e = _entry_from_jsonl(j)
+        if e:
+            entries.append(e)
+    return entries[-max_entries:]
+
+
+def _raw_tail(path: Path, lines: list[str]) -> list[dict]:
+    text = "\n".join(lines).strip()
+    if not text:
+        return []
+    return [{"role": "log", "text": text[-6000:], "ts": ""}]
+
+
+def _find_claude_file(sid: str) -> Path | None:
+    for base in [HOME / ".claude" / "projects", HOME / ".claude-work" / "projects"]:
+        if not base.exists():
+            continue
+        for f in base.rglob(f"{sid}.jsonl"):
+            return f
+    return None
+
+
+def _find_codex_file(sid: str) -> Path | None:
+    cdir = HOME / ".codex" / "sessions"
+    if not cdir.exists():
+        return None
+    for f in cdir.rglob("rollout-*.jsonl"):
+        parts = f.stem.split("-")
+        stem_sid = "-".join(parts[-5:]) if len(parts) >= 5 else f.stem
+        if stem_sid == sid:
+            return f
+    return None
+
+
+def _opencode_messages(sid: str) -> list[dict]:
+    db = HOME / ".local" / "share" / "opencode" / "opencode.db"
+    if not db.exists():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        cur = con.cursor()
+        entries: list[dict] = []
+        # opencode schema shifts over versions; try a few shapes
+        for stmt in [
+            "SELECT role, content, created_ms FROM message WHERE session_id=? ORDER BY created_ms ASC LIMIT 200",
+            "SELECT role, content, created_ms FROM messages WHERE session_id=? ORDER BY created_ms ASC LIMIT 200",
+            "SELECT role, text, created_ms FROM message WHERE session_id=? ORDER BY created_ms ASC LIMIT 200",
+        ]:
+            try:
+                cur.execute(stmt, (sid,))
+                rows = cur.fetchall()
+                if rows:
+                    for r in rows:
+                        raw = r[1]
+                        text = raw
+                        try:
+                            j = json.loads(raw)
+                            text = _text_from_content(j)
+                        except Exception:
+                            pass
+                        ts = ""
+                        if len(r) > 2 and r[2]:
+                            try:
+                                ts = dt.datetime.fromtimestamp(int(r[2]) / 1000).strftime("%H:%M:%S")
+                            except Exception:
+                                ts = str(r[2])
+                        entries.append({"role": str(r[0]), "text": str(text)[:4000], "ts": ts})
+                    break
+            except sqlite3.OperationalError:
+                continue
+        con.close()
+        return entries[-50:]
+    except Exception:
+        return []
+
+
+@app.get("/api/logs/{tool}/{session_id}")
+def api_logs(tool: str, session_id: str):
+    """Return the last page of a session's conversation for preview."""
+    tool = tool.lower()
+
+    if tool == "claude":
+        f = _find_claude_file(session_id)
+        if not f:
+            return JSONResponse({"ok": False, "error": "claude session file not found"}, status_code=404)
+        entries = _parse_jsonl(_read_last_lines(f, 300))
+        if not entries:
+            entries = _raw_tail(f, _read_last_lines(f, 100))
+        return {"ok": True, "tool": tool, "sid": session_id, "source": str(f), "entries": entries}
+
+    if tool == "codex":
+        f = _find_codex_file(session_id)
+        if not f:
+            return JSONResponse({"ok": False, "error": "codex rollout file not found"}, status_code=404)
+        entries = _parse_jsonl(_read_last_lines(f, 300))
+        if not entries:
+            entries = _raw_tail(f, _read_last_lines(f, 100))
+        return {"ok": True, "tool": tool, "sid": session_id, "source": str(f), "entries": entries}
+
+    if tool == "agy":
+        base = HOME / ".gemini" / "antigravity-cli" / "brain" / session_id
+        if not base.exists():
+            return JSONResponse({"ok": False, "error": "agy session directory not found"}, status_code=404)
+        candidates = [x for x in base.rglob("*") if x.is_file() and x.suffix.lower() in (".jsonl", ".json", ".txt", ".md", ".log")]
+        candidates.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+        for f in candidates:
+            lines = _read_last_lines(f, 300)
+            entries = _parse_jsonl(lines)
+            if not entries:
+                entries = _raw_tail(f, lines)
+            if entries:
+                return {"ok": True, "tool": tool, "sid": session_id, "source": str(f), "entries": entries}
+        return JSONResponse({"ok": False, "error": "no readable log files in agy session dir"}, status_code=404)
+
+    if tool == "kimi":
+        for base_dir in [HOME / ".kimi-code" / "sessions", HOME / ".kimi" / "sessions"]:
+            sdir = base_dir / session_id
+            if not sdir.exists():
+                continue
+            candidates = [x for x in sdir.rglob("*") if x.is_file() and x.suffix.lower() in (".jsonl", ".json", ".txt", ".md", ".log")]
+            candidates.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            for f in candidates:
+                lines = _read_last_lines(f, 300)
+                entries = _parse_jsonl(lines)
+                if not entries:
+                    entries = _raw_tail(f, lines)
+                if entries:
+                    return {"ok": True, "tool": tool, "sid": session_id, "source": str(f), "entries": entries}
+        return JSONResponse({"ok": False, "error": "kimi session not found"}, status_code=404)
+
+    if tool == "opencode":
+        entries = _opencode_messages(session_id)
+        if entries:
+            return {"ok": True, "tool": tool, "sid": session_id, "source": "opencode.db", "entries": entries}
+        return JSONResponse({"ok": False, "error": "no opencode messages found for this session"}, status_code=404)
+
+    return JSONResponse({"ok": False, "error": f"Unknown tool: {tool}"}, status_code=400)
+
+
+# ── play log ──────────────────────────────────────────────────────
 
 @app.get("/api/log")
 def get_log():
     return list(reversed(play_log))
 
 
-# ── API routes ────────────────────────────────────────────────────
+@app.delete("/api/log")
+def clear_log():
+    play_log.clear()
+    return {"ok": True}
+
+
+# ── sessions API ──────────────────────────────────────────────────
 
 @app.get("/api/sessions")
 def get_sessions(tool: str = Query("all", description="Tool name or 'all'")):
@@ -304,14 +460,6 @@ def get_sessions(tool: str = Query("all", description="Tool name or 'all'")):
     if tool in scanners:
         return {tool: scanners[tool]()}
     return {"error": f"Unknown tool: {tool}"}
-
-
-@app.get("/api/proxies")
-def get_proxies():
-    return {
-        "deepseek": test_deepseek(),
-        "kimi": test_kimi(),
-    }
 
 
 # ── dashboard HTML ────────────────────────────────────────────────
@@ -345,10 +493,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     --orange: #ff6348;
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  html {
-    overflow-y: scroll;
-    scrollbar-width: auto;
-  }
+  html { overflow-y: scroll; scrollbar-width: auto; }
   body {
     background: var(--bg);
     color: var(--text);
@@ -401,29 +546,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     padding: 20px; transition: border-color .25s, box-shadow .25s;
     display: flex; flex-direction: column; min-height: 240px;
   }
-  .panel:hover {
-    box-shadow: 0 0 30px rgba(0,240,255,0.04);
-  }
-  .panel.agy {
-    border-left: 3px solid var(--cyan);
-    --pc: var(--cyan);
-  }
-  .panel.claude {
-    border-left: 3px solid var(--purple);
-    --pc: var(--purple);
-  }
-  .panel.codex {
-    border-left: 3px solid var(--green);
-    --pc: var(--green);
-  }
-  .panel.opencode {
-    border-left: 3px solid var(--amber);
-    --pc: var(--amber);
-  }
-  .panel.kimi {
-    border-left: 3px solid var(--pink);
-    --pc: var(--pink);
-  }
+  .panel:hover { box-shadow: 0 0 30px rgba(0,240,255,0.04); }
+  .panel.agy      { border-left: 3px solid var(--cyan);   --pc: var(--cyan); }
+  .panel.claude   { border-left: 3px solid var(--purple); --pc: var(--purple); }
+  .panel.codex    { border-left: 3px solid var(--green);  --pc: var(--green); }
+  .panel.opencode { border-left: 3px solid var(--amber);  --pc: var(--amber); }
+  .panel.kimi     { border-left: 3px solid var(--pink);   --pc: var(--pink); }
+
   .panel-title {
     font-size: 14px; font-weight: 700; letter-spacing: 1.5px; text-transform: uppercase;
     margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center;
@@ -444,6 +573,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     padding: 12px 10px; border-radius: 6px;
     transition: background .15s; border: 1px solid transparent;
     border-bottom: 1px solid rgba(255,255,255,0.05);
+    display: flex; align-items: center; gap: 8px; min-height: 20px;
   }
   .session-row:last-child { border-bottom: none; }
   .session-row:hover { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.06); }
@@ -456,18 +586,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .session-row.latest:hover { background: linear-gradient(135deg, rgba(255,215,0,0.12) 0%, rgba(255,20,147,0.08) 100%); }
   .session-row.latest .session-date { color: var(--gold); }
 
-  .session-top {
-    display: flex; align-items: center; gap: 8px; min-height: 20px;
-  }
   .session-date {
     font-size: 13px; min-width: 120px;
     font-family: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', 'Consolas', monospace;
     color: var(--muted);
   }
-  .session-row .session-top .date { color: var(--muted); }
-  .session-row.latest .session-top .date { color: var(--gold); font-weight: 600; }
-
-
+  .session-title-link {
+    flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 14px; font-weight: 600; cursor: pointer;
+    font-family: 'Cascadia Code','Fira Code',monospace;
+    color: var(--text); transition: color .15s;
+  }
+  .session-title-link:hover { color: var(--pc, var(--cyan)); text-decoration: underline; }
+  .session-id-mini {
+    font-size: 11px; color: var(--muted); margin: 0 4px;
+    font-family: 'Cascadia Code','Fira Code',monospace;
+  }
 
   .play-btn {
     font-size: 18px; cursor: pointer; padding: 4px 12px; border: none; border-radius: 4px;
@@ -475,36 +609,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     transition: all .2s; flex-shrink: 0; line-height: 1; font-family: inherit;
   }
   .play-btn:hover { color: var(--pc, var(--green)); background: rgba(255,255,255,0.06); transform: scale(1.2); }
-  .play-btn:active { transform: scale(0.9); }
   .play-btn:active { transform: scale(0.92); }
   .play-btn.sending { color: var(--amber); background: rgba(255,176,0,0.1); animation: pulse 0.6s infinite; }
   .play-btn.done { color: var(--bg); background: var(--green); }
   .play-btn.fail { color: var(--bg); background: var(--red); }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
   .empty { color: var(--muted); font-size: 14px; padding: 24px 10px; text-align: center; letter-spacing: 0.5px; }
-
-  .proxy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 30px; }
-  @media (max-width: 500px) { .proxy-grid { grid-template-columns: 1fr; } }
-  .proxy-card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-    padding: 18px 20px; display: flex; align-items: center; gap: 14px;
-  }
-  .proxy-card .dot {
-    width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
-  }
-  .proxy-card .dot.ok { background: var(--green); box-shadow: 0 0 12px rgba(0,255,157,0.3); }
-  .proxy-card .dot.err { background: var(--red); box-shadow: 0 0 12px rgba(255,42,85,0.3); }
-  .proxy-card .info { flex: 1; }
-  .proxy-card .name { font-size: 15px; font-weight: 700; letter-spacing: 1px; }
-  .proxy-card .detail { font-size: 13px; color: var(--muted); margin-top: 2px; }
-  .proxy-card .label-tag { font-size: 10px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: rgba(255,255,255,0.15); }
-  .proxy-start {
-    background: transparent; border: 1px solid var(--border); color: var(--muted);
-    padding: 6px 14px; cursor: pointer; font-size: 13px; border-radius: 4px;
-    font-family: inherit; letter-spacing: 1px; transition: all .15s; flex-shrink: 0;
-  }
-  .proxy-start:hover { border-color: var(--green); color: var(--green); background: rgba(0,255,157,0.06); }
-  .proxy-start:disabled { opacity: 0.5; cursor: default; }
 
   .section-title {
     font-size: 14px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase;
@@ -549,16 +659,97 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     font-family: inherit; transition: all .15s;
   }
   .toolbar .jump-btn:hover { border-color: var(--cyan); color: var(--cyan); background: rgba(0,240,255,0.05); }
+
+  /* ── session log modal ─────────────────────────────────────── */
+  .log-modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.72);
+    display: none; align-items: center; justify-content: center;
+    z-index: 1000; padding: 40px;
+    backdrop-filter: blur(4px);
+  }
+  .log-modal-backdrop.open { display: flex; }
+  .log-modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: 100%; max-width: 960px; max-height: 88vh;
+    display: flex; flex-direction: column;
+    box-shadow: 0 20px 80px rgba(0,240,255,0.15);
+    border-left: 3px solid var(--pc, var(--cyan));
+  }
+  .log-modal-header {
+    padding: 18px 22px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 16px;
+  }
+  .log-modal-title {
+    font-size: 14px; font-weight: 700; letter-spacing: 1.5px;
+    text-transform: uppercase; color: var(--pc, var(--cyan));
+  }
+  .log-modal-sub {
+    font-size: 12px; color: var(--muted); margin-top: 4px;
+    font-family: 'Cascadia Code','Fira Code',monospace;
+    word-break: break-all;
+  }
+  .log-modal-src {
+    font-size: 10px; color: var(--muted); opacity: 0.55; margin-top: 3px;
+    font-family: 'Cascadia Code','Fira Code',monospace;
+    word-break: break-all;
+  }
+  .log-close-btn {
+    background: transparent; border: 1px solid var(--border);
+    color: var(--muted); padding: 6px 14px; border-radius: 4px;
+    cursor: pointer; font-family: inherit; font-size: 13px; letter-spacing: 0.5px;
+    flex-shrink: 0;
+  }
+  .log-close-btn:hover { color: var(--red); border-color: var(--red); background: rgba(255,42,85,0.06); }
+  .log-modal-body {
+    padding: 18px 22px; overflow-y: auto; flex: 1;
+    font-family: 'Cascadia Code','Fira Code','JetBrains Mono','Consolas',monospace;
+    font-size: 13px; line-height: 1.55;
+  }
+  .log-modal-body::-webkit-scrollbar { width: 8px; }
+  .log-modal-body::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+  .log-message {
+    margin-bottom: 12px; padding: 10px 14px; border-radius: 6px;
+    border-left: 2px solid var(--border); background: rgba(255,255,255,0.015);
+  }
+  .log-message.role-user      { border-left-color: var(--cyan);   background: rgba(0,240,255,0.04); }
+  .log-message.role-human     { border-left-color: var(--cyan);   background: rgba(0,240,255,0.04); }
+  .log-message.role-assistant { border-left-color: var(--purple); background: rgba(176,38,255,0.04); }
+  .log-message.role-model     { border-left-color: var(--purple); background: rgba(176,38,255,0.04); }
+  .log-message.role-tool      { border-left-color: var(--amber);  background: rgba(255,176,0,0.03); }
+  .log-message.role-system    { border-left-color: var(--muted); }
+  .log-message.role-log       { border-left-color: var(--muted); }
+  .log-role {
+    font-size: 10px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 6px;
+  }
+  .log-message.role-user      .log-role,
+  .log-message.role-human     .log-role { color: var(--cyan); }
+  .log-message.role-assistant .log-role,
+  .log-message.role-model     .log-role { color: var(--purple); }
+  .log-message.role-tool      .log-role { color: var(--amber); }
+  .log-text {
+    white-space: pre-wrap; word-break: break-word; color: var(--text);
+    font-family: 'Cascadia Code','Fira Code','JetBrains Mono','Consolas',monospace;
+    font-size: 13px;
+  }
+  .log-loading, .log-empty {
+    text-align: center; color: var(--muted); padding: 60px 20px;
+    font-family: 'Cascadia Code','Fira Code',monospace; font-size: 13px;
+  }
+  .log-empty.err { color: var(--red); }
 </style>
 </head>
 <body>
 <div class="header">
   <div>
     <h1 class="mono">RESUME DASHBOARD</h1>
-    <div class="subtitle">click <span style="color:var(--green)">&#9654;</span> to resume any session in a new terminal</div>
+    <div class="subtitle">click the session <b>title</b> to preview its last page &middot; click <span style="color:var(--green)">&#9654;</span> to resume in a new terminal</div>
   </div>
   <div class="header-right">
     <div style="display:flex;gap:8px;align-items:center">
+      <a href="https://github.com/herochampionai/session-resume" target="_blank" style="text-decoration:none">
+        <button class="btn" title="Open GitHub repo">&#128279; GitHub</button>
+      </a>
       <button class="btn primary" onclick="refreshAll()">&#8635; REFRESH</button>
       <span class="mono" id="ts" style="font-size:11px;color:var(--muted)"></span>
     </div>
@@ -567,23 +758,37 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
 <div class="toolbar">
   <span class="label">JUMP:</span>
-  <button class="jump-btn" onclick="scrollTo('p-agy')">AGY</button>
-  <button class="jump-btn" onclick="scrollTo('p-claude')">CLAUDE</button>
-  <button class="jump-btn" onclick="scrollTo('p-codex')">CODEX</button>
-  <button class="jump-btn" onclick="scrollTo('p-opencode')">OPENCODE</button>
-  <button class="jump-btn" onclick="scrollTo('p-kimi')">KIMI</button>
+  <button class="jump-btn" onclick="scrollToPanel('p-agy')">AGY</button>
+  <button class="jump-btn" onclick="scrollToPanel('p-claude')">CLAUDE</button>
+  <button class="jump-btn" onclick="scrollToPanel('p-codex')">CODEX</button>
+  <button class="jump-btn" onclick="scrollToPanel('p-opencode')">OPENCODE</button>
+  <button class="jump-btn" onclick="scrollToPanel('p-kimi')">KIMI</button>
 </div>
 
 <div class="grid" id="sessions-grid"></div>
-
-<div class="section-title">PROXY STATUS</div>
-<div class="proxy-grid" id="proxies-grid"></div>
 
 <div class="section-title">PLAY LOG <span style="font-weight:400;color:var(--muted);font-size:13px">(live)</span></div>
 <div class="log-feed" id="log-feed"></div>
 <div class="footer-bar">
   <span class="mono" id="footer-ts"></span>
   <span class="clear" onclick="clearLog()">&#10005; clear</span>
+</div>
+
+<!-- session log modal -->
+<div class="log-modal-backdrop" id="log-modal" onclick="handleBackdropClick(event)">
+  <div class="log-modal" id="log-modal-inner">
+    <div class="log-modal-header">
+      <div style="min-width:0;flex:1">
+        <div class="log-modal-title" id="log-modal-title">SESSION LOG</div>
+        <div class="log-modal-sub" id="log-modal-sub"></div>
+        <div class="log-modal-src" id="log-modal-src"></div>
+      </div>
+      <button class="log-close-btn" onclick="closeLogModal()">&#10005; close</button>
+    </div>
+    <div class="log-modal-body" id="log-modal-body">
+      <div class="log-loading">loading...</div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -600,14 +805,24 @@ const ACCENTS = {
 };
 const TOOL_KEYS = ['agy','claude','codex','opencode','kimi'];
 
-function scrollTo(id) {
+function escapeHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function attrEscape(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function scrollToPanel(id) {
   const el = document.getElementById(id);
   if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function refreshAll() {
   document.getElementById('ts').textContent = 'loading...';
-  await Promise.all([loadSessions(), loadProxies(), loadLog()]);
+  await Promise.all([loadSessions(), loadLog()]);
   const n = new Date();
   document.getElementById('ts').textContent = n.toLocaleTimeString();
   document.getElementById('footer-ts').textContent = 'sync: ' + n.toLocaleString();
@@ -634,29 +849,53 @@ async function loadSessions() {
         for (let i = 0; i < sessions.length; i++) {
           const s = sessions[i];
           const cls = i === 0 ? 'session-row latest' : 'session-row';
-          const dateFmt = s.date_fmt || '--';
-          const rawId = s.id;
+          const dateFmt = escapeHtml(s.date_fmt || '--');
+          const rawId = s.id || '';
           const title = s.title || rawId.slice(0, 36);
           const displayId = rawId.length > 24 ? rawId.slice(0, 22) + '..' : rawId;
-          rows += `<div class="${cls}">
-            <span class="session-date">${dateFmt}</span>
-            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:600;font-family:'Cascadia Code','Fira Code',monospace" title="${rawId}">${title}</span>
-            <span style="font-size:11px;color:var(--muted);margin:0 4px;font-family:monospace">${displayId}</span>
-            <button class="play-btn" onclick="playResume('${tool}','${rawId}',this)" title="Resume session" style="--pc:${accent}">&#9655;</button>
-          </div>`;
+          rows += '<div class="' + cls + '" style="--pc:' + accent + '">' +
+            '<span class="session-date">' + dateFmt + '</span>' +
+            '<span class="session-title-link" ' +
+                'data-tool="' + attrEscape(tool) + '" ' +
+                'data-sid="' + attrEscape(rawId) + '" ' +
+                'data-title="' + attrEscape(title) + '" ' +
+                'title="Click to view last page of this session\'s log">' +
+                escapeHtml(title) + '</span>' +
+            '<span class="session-id-mini" title="' + attrEscape(rawId) + '">' + escapeHtml(displayId) + '</span>' +
+            '<button class="play-btn" ' +
+                'data-action="resume" ' +
+                'data-tool="' + attrEscape(tool) + '" ' +
+                'data-sid="' + attrEscape(rawId) + '" ' +
+                'title="Resume session" style="--pc:' + accent + '">&#9655;</button>' +
+          '</div>';
         }
       }
 
-      panel.innerHTML = `<div class="panel-title" style="color:${accent}">
-        ${LABELS[tool]}<span class="hint">sessions</span>
-        <span class="count">${sessions.length}</span>
-      </div><div class="session-list">${rows}</div>`;
+      panel.innerHTML = '<div class="panel-title" style="color:' + accent + '">' +
+        LABELS[tool] + '<span class="hint">sessions</span>' +
+        '<span class="count">' + sessions.length + '</span>' +
+        '</div><div class="session-list">' + rows + '</div>';
       grid.appendChild(panel);
     }
   } catch (e) {
-    document.getElementById('sessions-grid').innerHTML = `<div style="color:var(--red);padding:20px">Error: ${e.message}</div>`;
+    document.getElementById('sessions-grid').innerHTML =
+      '<div style="color:var(--red);padding:20px">Error: ' + escapeHtml(e.message) + '</div>';
   }
 }
+
+// event delegation for row actions (avoids inline-quote escaping issues)
+document.getElementById('sessions-grid').addEventListener('click', function(ev) {
+  const playBtn = ev.target.closest('[data-action="resume"]');
+  if (playBtn) {
+    ev.stopPropagation();
+    return playResume(playBtn.dataset.tool, playBtn.dataset.sid, playBtn);
+  }
+  const titleLink = ev.target.closest('.session-title-link');
+  if (titleLink) {
+    ev.stopPropagation();
+    return openLogModal(titleLink.dataset.tool, titleLink.dataset.sid, titleLink.dataset.title);
+  }
+});
 
 async function playResume(tool, sid, btn) {
   btn.classList.remove('done','fail');
@@ -682,54 +921,63 @@ async function playResume(tool, sid, btn) {
   loadLog();
 }
 
-async function loadProxies() {
+// ── session log modal ─────────────────────────────────────────
+
+async function openLogModal(tool, sid, title) {
+  const modal = document.getElementById('log-modal');
+  const inner = document.getElementById('log-modal-inner');
+  const body = document.getElementById('log-modal-body');
+  const accent = ACCENTS[tool] || 'var(--cyan)';
+  inner.style.setProperty('--pc', accent);
+  document.getElementById('log-modal-title').textContent =
+    'SESSION LOG · ' + (LABELS[tool] || tool).toUpperCase();
+  document.getElementById('log-modal-title').style.color = accent;
+  document.getElementById('log-modal-sub').textContent = (title || '') + '  ·  ' + sid;
+  document.getElementById('log-modal-src').textContent = '';
+  body.innerHTML = '<div class="log-loading">loading last page of session…</div>';
+  modal.classList.add('open');
   try {
-    const r = await fetch('/api/proxies');
+    const r = await fetch('/api/logs/' + tool + '/' + encodeURIComponent(sid));
     const data = await r.json();
-    const grid = document.getElementById('proxies-grid');
-    grid.innerHTML = '';
-    for (const [name, px] of Object.entries(data)) {
-      const ok = px.status === 'ok';
-      const card = document.createElement('div');
-      card.className = 'proxy-card';
-      const dot = '<div class="dot ' + (ok ? 'ok' : 'err') + '"></div>';
-      const statusLabel = ok ? 'ONLINE' : 'OFFLINE';
-      const info = '<div class="info"><div class="name" style="color:' + (ok ? '#00ff9d' : '#ff2a55') + '">' +
-        name.toUpperCase() + ' <span class="label-tag">[' + statusLabel + ']</span></div>' +
-        '<div class="detail">' + (px.detail || px.model || '') + '</div></div>';
-      let btn = '';
-      if (!ok) {
-        btn = '<button class="proxy-start" onclick="startProxy(\'' + name + '\',this)">START</button>';
-      }
-      card.innerHTML = dot + info + btn;
-      grid.appendChild(card);
+    if (!data.ok) {
+      body.innerHTML = '<div class="log-empty err">' + escapeHtml(data.error || 'unknown error') + '</div>';
+      return;
     }
-  } catch (e) {
-    document.getElementById('proxies-grid').innerHTML = '<div style="color:var(--red)">Error: ' + e.message + '</div>';
+    if (data.source) {
+      document.getElementById('log-modal-src').textContent = 'source: ' + data.source;
+    }
+    const entries = data.entries || [];
+    if (entries.length === 0) {
+      body.innerHTML = '<div class="log-empty">&#8212; no log entries found &#8212;</div>';
+      return;
+    }
+    body.innerHTML = entries.map(function(e) {
+      const roleRaw = (e.role || 'log').toLowerCase();
+      const known = ['user','human','assistant','model','tool','system','log'];
+      const roleCls = 'role-' + (known.includes(roleRaw) ? roleRaw : 'log');
+      const tsPart = e.ts ? ' · ' + escapeHtml(e.ts) : '';
+      return '<div class="log-message ' + roleCls + '">' +
+        '<div class="log-role">' + escapeHtml(roleRaw) + tsPart + '</div>' +
+        '<div class="log-text">' + escapeHtml(e.text || '') + '</div>' +
+      '</div>';
+    }).join('');
+    body.scrollTop = body.scrollHeight;
+  } catch (err) {
+    body.innerHTML = '<div class="log-empty err">error: ' + escapeHtml(err.message) + '</div>';
   }
 }
 
-async function startProxy(name, btn) {
-  btn.textContent = '...';
-  btn.disabled = true;
-  try {
-    const r = await fetch('/api/proxy/start/' + name, { method: 'POST' });
-    const data = await r.json();
-    if (data.ok) {
-      btn.textContent = 'OK';
-      btn.style.borderColor = 'var(--green)';
-      btn.style.color = 'var(--green)';
-      setTimeout(loadProxies, 3000);
-    } else {
-      throw new Error(data.error || 'failed');
-    }
-  } catch (e) {
-    btn.textContent = 'FAIL';
-    btn.style.borderColor = 'var(--red)';
-    btn.style.color = 'var(--red)';
-    setTimeout(loadProxies, 4000);
-  }
+function closeLogModal() {
+  document.getElementById('log-modal').classList.remove('open');
 }
+function handleBackdropClick(ev) {
+  if (ev.target.id === 'log-modal') closeLogModal();
+}
+document.addEventListener('keydown', function(ev) {
+  if (ev.key === 'Escape') closeLogModal();
+});
+
+// ── play log feed ─────────────────────────────────────────────
 
 async function loadLog() {
   try {
@@ -738,9 +986,9 @@ async function loadLog() {
     const feed = document.getElementById('log-feed');
     feed.innerHTML = entries.map(function(e) {
       return '<div class="log-entry">' +
-        '<span class="log-ts">' + e.ts_fmt + '</span>' +
-        '<span class="log-tag ' + (e.status === 'launched' ? 'log-ok' : 'log-error') + '">' + e.tool + '</span>' +
-        '<span class="log-detail">' + (e.detail || e.sid) + '</span></div>';
+        '<span class="log-ts">' + escapeHtml(e.ts_fmt) + '</span>' +
+        '<span class="log-tag ' + (e.status === 'launched' ? 'log-ok' : 'log-error') + '">' + escapeHtml(e.tool) + '</span>' +
+        '<span class="log-detail">' + escapeHtml(e.detail || e.sid) + '</span></div>';
     }).join('');
     feed.scrollTop = feed.scrollHeight;
   } catch (e) {}
@@ -762,20 +1010,14 @@ def dashboard():
     return DASHBOARD_HTML
 
 
-@app.delete("/api/log")
-def clear_log():
-    play_log.clear()
-    return {"ok": True}
-
-
 if __name__ == "__main__":
     print("=" * 42)
-    print("  RESUME DASHBOARD v2")
+    print("  RESUME DASHBOARD v3")
     print("  http://localhost:8765")
     print("")
     print("  > one-click session resume")
     print("  * most recent session highlighted")
+    print("  > click title to preview last page")
     print("  > live play log")
     print("=" * 42)
     uvicorn.run(app, host="0.0.0.0", port=8765)
-
