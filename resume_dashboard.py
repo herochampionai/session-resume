@@ -25,6 +25,11 @@ HOME = Path.home()
 BASE = Path(__file__).resolve().parent
 SCRIPT_PATH = Path(__file__).resolve()
 
+# make the editor's session_scanner importable (single source of truth)
+_EDITOR_DIR = Path(r"C:\Users\youha\text-editor")
+if str(_EDITOR_DIR) not in sys.path:
+    sys.path.insert(0, str(_EDITOR_DIR))
+
 STARTUP_DIR = Path(os.environ.get("APPDATA", str(HOME / "AppData" / "Roaming"))) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
 STARTUP_VBS = STARTUP_DIR / "ResumeDashboard.vbs"
 
@@ -328,35 +333,52 @@ def _opencode_messages(sid: str) -> list[dict]:
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         cur = con.cursor()
-        entries: list[dict] = []
-        for stmt in [
-            "SELECT role, content, created_ms FROM message WHERE session_id=? ORDER BY created_ms ASC LIMIT 200",
-            "SELECT role, content, created_ms FROM messages WHERE session_id=? ORDER BY created_ms ASC LIMIT 200",
-            "SELECT role, text, created_ms FROM message WHERE session_id=? ORDER BY created_ms ASC LIMIT 200",
-        ]:
-            try:
-                cur.execute(stmt, (sid,))
-                rows = cur.fetchall()
-                if rows:
-                    for r in rows:
-                        raw = r[1]
-                        text = raw
-                        try:
-                            j = json.loads(raw)
-                            text = _text_from_content(j)
-                        except Exception:
-                            pass
-                        ts = ""
-                        if len(r) > 2 and r[2]:
-                            try:
-                                ts = dt.datetime.fromtimestamp(int(r[2]) / 1000).strftime("%H:%M:%S")
-                            except Exception:
-                                ts = str(r[2])
-                        entries.append({"role": str(r[0]), "text": str(text)[:4000], "ts": ts})
-                    break
-            except sqlite3.OperationalError:
-                continue
+        msgs = cur.execute(
+            "SELECT id, data FROM message WHERE session_id=? ORDER BY time_created ASC LIMIT 200",
+            (sid,)).fetchall()
+        parts = cur.execute(
+            "SELECT message_id, data FROM part WHERE session_id=? ORDER BY time_created ASC LIMIT 500",
+            (sid,)).fetchall()
         con.close()
+        by_id: dict[str, dict] = {}
+        for mid, raw in msgs:
+            try:
+                j = json.loads(raw)
+            except Exception:
+                continue
+            role = j.get("role", "?")
+            ts = ""
+            t = j.get("time") or {}
+            if isinstance(t, dict) and t.get("created"):
+                try:
+                    ts = dt.datetime.fromtimestamp(int(t["created"]) / 1000).strftime("%H:%M:%S")
+                except Exception:
+                    pass
+            by_id[mid] = {"role": role, "ts": ts, "texts": []}
+        for mid, raw in parts:
+            if mid not in by_id:
+                continue
+            try:
+                j = json.loads(raw)
+            except Exception:
+                continue
+            ptype = j.get("type", "")
+            if ptype == "text":
+                by_id[mid]["texts"].append(str(j.get("text", "")))
+            elif ptype == "tool":
+                tool = j.get("tool", "?")
+                inp = j.get("state", {}).get("input", {})
+                try:
+                    inp_s = json.dumps(inp)[:300]
+                except Exception:
+                    inp_s = str(inp)[:300]
+                by_id[mid]["texts"].append(f"[tool:{tool}] {inp_s}")
+        entries = []
+        for mid, m in by_id.items():
+            text = "\n".join(m["texts"]).strip()
+            if not text:
+                continue
+            entries.append({"role": m["role"], "text": text[:4000], "ts": m["ts"]})
         return entries[-50:]
     except Exception:
         return []
@@ -417,6 +439,22 @@ def api_logs(tool: str, session_id: str):
     if not entries:
         return JSONResponse({"ok": False, "error": f"no log data for {tool}/{session_id}"}, status_code=404)
     return {"ok": True, "tool": tool, "sid": session_id, "source": source, "entries": entries}
+
+
+@app.get("/api/transcript/{tool}/{session_id}")
+def api_transcript(tool: str, session_id: str):
+    """Full session transcript as text (uses the editor's session_scanner)."""
+    try:
+        import session_scanner as ss
+    except ImportError:
+        return JSONResponse({"ok": False, "error": "session_scanner not importable"}, status_code=500)
+    entry = ss.find_session(tool, session_id)
+    if entry is None:
+        return JSONResponse({"ok": False, "error": f"session not found: {tool}/{session_id}"}, status_code=404)
+    text = ss.extract_transcript(tool, session_id)
+    stats = ss.extract_stats(tool, session_id)
+    return {"ok": True, "tool": tool, "id": session_id, "title": entry["title"],
+            "date": entry["date"], "size": entry["size"], "text": text, "stats": stats}
 
 
 def _last_two_preview(entries: list[dict]) -> str:
